@@ -25,6 +25,6 @@
 		<text>0 is the sharpest result, every +1.0 halves the sharpening. AMD's default is around 0.2.</text>
 	</string>
 	<string id="ui_mcm_anomaly_fsr_note">
-		<text>Set a resolution lower than your monitor in Options > Video (Borderless or Fullscreen mode) to use FSR. Requires the DX11 renderer and the modded exes.</text>
+		<text>Set a resolution lower than your monitor in Options > Video (Borderless or Fullscreen mode) to use FSR. Requires the modded exes with the DX11 or DX12 renderer. On DX12, the built-in FSR 3.1 / XeSS upscalers can stay on: this mod only does the last step to your display.</text>
 	</string>
 </string_table>

@@ -1,6 +1,6 @@
 --[[
 	Anomaly FSR 1
-	AMD FidelityFX Super Resolution 1.0 for the DX11 renderer.
+	AMD FidelityFX Super Resolution 1.0 for the DX11 and DX12 renderers.
 
 	When the game resolution (Options > Video > Resolution) is lower than the window (borderless)
 	or the display (fullscreen), bin\anomaly_fsr.dll upscales every frame with FSR 1 EASU and

@@ -6,11 +6,21 @@
 // On Present the game buffer is upscaled into the real buffer with FSR 1, or simply copied when
 // the sizes already match. The game never sees the real buffers, so nothing else in the engine
 // has to change.
+//
+// D3D11 renderer (AnomalyDX11*.exe): the engine resizes its swapchain on every device reset, so
+// ResizeBuffers is where it gets virtualized.
+// D3D12 renderer (AnomalyDX12*.exe): the engine creates a new swapchain on every device reset
+// (CreateSwapChainForHwnd with its command queue), so the factory's swapchain creation is hooked
+// too; that is also where the command queue comes from. The game gets one game buffer per
+// swapchain buffer and a virtual back buffer index that advances with each Present.
 #include "swapchain_hooks.h"
 
 #include "common.h"
 #include "fsr_pass.h"
+#include "fsr_pass12.h"
 #include "log.h"
+
+#include <dxgi1_4.h>
 
 #include <cstdarg>
 #include <cstdio>
@@ -28,7 +38,7 @@ Settings& GetSettings()
 namespace {
 
 // Vtable slots (IUnknown 0-2, IDXGIObject 3-6, IDXGIDeviceSubObject 7, IDXGISwapChain 8-17,
-// IDXGISwapChain1 18-28).
+// IDXGISwapChain1 18-28, IDXGISwapChain2 29-35, IDXGISwapChain3 36-39).
 enum Slot : int
 {
     kRelease = 2,
@@ -39,7 +49,17 @@ enum Slot : int
     kResizeTarget = 14,
     kGetDesc1 = 18,
     kPresent1 = 22,
-    kSlotCount = 23,
+    kGetCurrentBackBufferIndex = 36,
+    kResizeBuffers1 = 39,
+    kSlotCount = 40,
+};
+
+// IDXGIFactory vtable slots (IDXGIFactory 7-11, IDXGIFactory1 12-13, IDXGIFactory2 14-...).
+enum FactorySlot : int
+{
+    kCreateSwapChain = 10,
+    kCreateSwapChainForHwnd = 15,
+    kFactorySlotCount = 16,
 };
 
 using PFN_Release = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
@@ -50,6 +70,16 @@ using PFN_ResizeBuffers = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UIN
 using PFN_ResizeTarget = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, const DXGI_MODE_DESC*);
 using PFN_GetDesc1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, DXGI_SWAP_CHAIN_DESC1*);
 using PFN_Present1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+using PFN_GetCurrentBackBufferIndex = UINT(STDMETHODCALLTYPE*)(IDXGISwapChain3*);
+using PFN_ResizeBuffers1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT,
+                                                       const UINT*, IUnknown* const*);
+using PFN_CreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*,
+                                                        IDXGISwapChain**);
+using PFN_CreateSwapChainForHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND,
+                                                               const DXGI_SWAP_CHAIN_DESC1*,
+                                                               const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*,
+                                                               IDXGISwapChain1**);
+using PFN_CreateFactory1 = HRESULT(WINAPI*)(REFIID, void**);
 using PFN_CreateDevice = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*,
                                           UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
 
@@ -63,6 +93,29 @@ constexpr int kMaxVTables = 4;
 HookedVTable g_vtables[kMaxVTables];
 std::atomic<int> g_vtableCount{0};
 Lock g_installLock;
+Lock g_patchLock; // vtable patching, also from the factory hooks
+
+struct HookedFactoryVTable
+{
+    void** vtable = nullptr;
+    void* original[kFactorySlotCount] = {};
+};
+
+HookedFactoryVTable g_factoryVTables[kMaxVTables];
+std::atomic<int> g_factoryVTableCount{0};
+
+template <typename Fn>
+Fn OriginalFactory(void* object, FactorySlot slot)
+{
+    void** vtable = *static_cast<void***>(object);
+    const int count = g_factoryVTableCount.load(std::memory_order_acquire);
+    for (int i = 0; i < count; ++i)
+    {
+        if (g_factoryVTables[i].vtable == vtable)
+            return reinterpret_cast<Fn>(g_factoryVTables[i].original[slot]);
+    }
+    return reinterpret_cast<Fn>(g_factoryVTables[0].original[slot]);
+}
 
 const HookedVTable& VTableFor(void* object)
 {
@@ -111,6 +164,14 @@ struct SwapChainState
 
     bool virtualized = false;
     bool loggedUnsupported = false;
+
+    // D3D12 renderer
+    bool d3d12 = false;
+    FsrPass12 pass12;
+    ID3D12CommandQueue* queue = nullptr; // the game's queue, from swapchain creation
+    UINT virtualIndex = 0;               // back buffer index the game sees
+    bool loggedComposeFailure = false;
+
     ID3D11Texture2D* gameBuffer = nullptr;
     ID3D11ShaderResourceView* gameSrv = nullptr;
     UINT gameW = 0;
@@ -132,9 +193,15 @@ struct SwapChainState
     {
         SafeRelease(gameSrv);
         SafeRelease(gameBuffer);
+        pass12.ReleaseGameBuffers();
     }
 
-    ~SwapChainState() { ReleaseGameBuffer(); }
+    ~SwapChainState()
+    {
+        ReleaseGameBuffer();
+        pass12.Shutdown();
+        SafeRelease(queue);
+    }
 };
 
 Lock g_stateLock;
@@ -168,8 +235,57 @@ HRESULT OrigGetDesc(IDXGISwapChain* swapChain, DXGI_SWAP_CHAIN_DESC* desc)
     return Original<PFN_GetDesc>(swapChain, kGetDesc)(swapChain, desc);
 }
 
-// Called after the game resized the swapchain: give it a private buffer of the requested size.
-void Virtualize(SwapChainState& state, IDXGISwapChain* swapChain, UINT flags)
+void FinishVirtualize(SwapChainState& state, const DXGI_SWAP_CHAIN_DESC& desc, UINT flags);
+
+// D3D12 part of Virtualize: one game buffer per swapchain buffer, composed on the game's queue.
+bool Virtualize12(SwapChainState& state, IDXGISwapChain* swapChain, const DXGI_SWAP_CHAIN_DESC& desc,
+                  ID3D12CommandQueue* queue)
+{
+    ID3D12Device* device = nullptr;
+    if (FAILED(swapChain->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))))
+        return false;
+    state.d3d12 = true;
+
+    if (queue && queue != state.queue)
+    {
+        SafeRelease(state.queue);
+        state.queue = queue;
+        queue->AddRef();
+    }
+    // Windows' DXGI hands out the queue of a D3D12 swapchain; D3DMetal's doesn't.
+    if (!state.queue)
+        swapChain->GetDevice(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&state.queue));
+    if (!state.queue)
+    {
+        device->Release();
+        Log("D3D12: the game's command queue is not known yet; FSR applies after the next video reset.");
+        SetStatus(HookState::WaitingForReset, "waiting for the game to recreate its swapchain");
+        return true;
+    }
+
+    bool ready = state.pass12.Device() == device || state.pass12.Init(device);
+    device->Release();
+
+    ID3D12Resource* real = nullptr;
+    ready = ready && desc.BufferCount <= FsrPass12::kMaxGameBuffers &&
+            SUCCEEDED(Original<PFN_GetBuffer>(swapChain, kGetBuffer)(swapChain, 0, __uuidof(ID3D12Resource),
+                                                                     reinterpret_cast<void**>(&real))) &&
+            state.pass12.CreateGameBuffers(real, desc.BufferCount);
+    SafeRelease(real);
+    if (!ready)
+    {
+        SetStatus(HookState::WaitingForReset, "FSR could not initialize (see log)");
+        return true;
+    }
+    state.virtualIndex = 0;
+    state.loggedComposeFailure = false;
+    state.virtualized = true;
+    return true;
+}
+
+// Called after the game resized (or created) the swapchain: give it a private buffer of the
+// requested size. queue: the D3D12 command queue the swapchain presents on, when known.
+void Virtualize(SwapChainState& state, IDXGISwapChain* swapChain, UINT flags, ID3D12CommandQueue* queue = nullptr)
 {
     state.virtualized = false;
     state.ReleaseGameBuffer();
@@ -181,12 +297,19 @@ void Virtualize(SwapChainState& state, IDXGISwapChain* swapChain, UINT flags)
     ID3D11Device* device = nullptr;
     if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))))
     {
+        if (Virtualize12(state, swapChain, desc, queue))
+        {
+            if (state.virtualized)
+                FinishVirtualize(state, desc, flags);
+            return;
+        }
         if (!state.loggedUnsupported)
-            Log("The game is not using Direct3D 11. FSR needs the DX11 renderer (AnomalyDX11.exe / AnomalyDX11AVX.exe).");
+            Log("The game is using neither Direct3D 11 nor Direct3D 12; FSR is not available.");
         state.loggedUnsupported = true;
-        SetStatus(HookState::WaitingForReset, "unsupported renderer (DX11 required)");
+        SetStatus(HookState::WaitingForReset, "unsupported renderer (DX11 or DX12 required)");
         return;
     }
+    state.d3d12 = false;
 
     bool ready = state.pass.Device() == device || state.pass.Init(device);
     if (ready)
@@ -219,6 +342,11 @@ void Virtualize(SwapChainState& state, IDXGISwapChain* swapChain, UINT flags)
     }
 
     state.virtualized = true;
+    FinishVirtualize(state, desc, flags);
+}
+
+void FinishVirtualize(SwapChainState& state, const DXGI_SWAP_CHAIN_DESC& desc, UINT flags)
+{
     state.window = desc.OutputWindow;
     state.gameW = desc.BufferDesc.Width;
     state.gameH = desc.BufferDesc.Height;
@@ -330,6 +458,21 @@ void ChooseOutputSize(const SwapChainState& state, UINT& w, UINT& h)
     }
 }
 
+// The real swapchain's current buffer (D3D12 swapchains are always IDXGISwapChain3).
+UINT RealBackBufferIndex(IDXGISwapChain* swapChain)
+{
+    if (auto original = Original<PFN_GetCurrentBackBufferIndex>(swapChain, kGetCurrentBackBufferIndex))
+        return original(static_cast<IDXGISwapChain3*>(swapChain));
+    UINT index = 0;
+    IDXGISwapChain3* swapChain3 = nullptr;
+    if (SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3))))
+    {
+        index = swapChain3->GetCurrentBackBufferIndex();
+        swapChain3->Release();
+    }
+    return index;
+}
+
 // Returns true if the frame was composed (i.e. the swapchain is virtualized).
 bool ComposeFrame(IDXGISwapChain* swapChain)
 {
@@ -344,8 +487,17 @@ bool ComposeFrame(IDXGISwapChain* swapChain)
     const bool retryingFailedSize = targetW == state->failedW && targetH == state->failedH;
     if ((targetW != state->realW || targetH != state->realH) && !retryingFailedSize)
     {
-        state->pass.ReleaseIntermediate();
-        state->pass.Flush();
+        if (state->d3d12)
+        {
+            // D3D12: nothing of ours may still be using the old buffers on the GPU.
+            state->pass12.ReleaseIntermediate();
+            state->pass12.WaitIdle();
+        }
+        else
+        {
+            state->pass.ReleaseIntermediate();
+            state->pass.Flush();
+        }
         HRESULT hr = Original<PFN_ResizeBuffers>(swapChain, kResizeBuffers)(swapChain, 0, targetW, targetH,
                                                                             DXGI_FORMAT_UNKNOWN, state->flags);
         if (FAILED(hr))
@@ -362,15 +514,27 @@ bool ComposeFrame(IDXGISwapChain* swapChain)
     }
 
     ID3D11Texture2D* backBuffer = nullptr;
-    if (FAILED(Original<PFN_GetBuffer>(swapChain, kGetBuffer)(swapChain, 0, __uuidof(ID3D11Texture2D),
-                                                              reinterpret_cast<void**>(&backBuffer))))
-        return true;
-
-    D3D11_TEXTURE2D_DESC backDesc = {};
-    backBuffer->GetDesc(&backDesc);
-
-    state->realW = backDesc.Width;
-    state->realH = backDesc.Height;
+    ID3D12Resource* backBuffer12 = nullptr;
+    if (state->d3d12)
+    {
+        const UINT realIndex = RealBackBufferIndex(swapChain);
+        if (FAILED(Original<PFN_GetBuffer>(swapChain, kGetBuffer)(swapChain, realIndex, __uuidof(ID3D12Resource),
+                                                                  reinterpret_cast<void**>(&backBuffer12))))
+            return true;
+        const D3D12_RESOURCE_DESC backDesc = backBuffer12->GetDesc();
+        state->realW = static_cast<UINT>(backDesc.Width);
+        state->realH = backDesc.Height;
+    }
+    else
+    {
+        if (FAILED(Original<PFN_GetBuffer>(swapChain, kGetBuffer)(swapChain, 0, __uuidof(ID3D11Texture2D),
+                                                                  reinterpret_cast<void**>(&backBuffer))))
+            return true;
+        D3D11_TEXTURE2D_DESC backDesc = {};
+        backBuffer->GetDesc(&backDesc);
+        state->realW = backDesc.Width;
+        state->realH = backDesc.Height;
+    }
 
     const Settings& settings = GetSettings();
     const bool upscaling = state->realW != state->gameW || state->realH != state->gameH;
@@ -401,9 +565,26 @@ bool ComposeFrame(IDXGISwapChain* swapChain)
         SetStatus(HookState::Native, "%ux%u, no upscaling needed", state->realW, state->realH);
     }
 
-    state->pass.Compose(state->gameBuffer, state->gameSrv, state->gameW, state->gameH, backBuffer, state->realW,
-                        state->realH, state->format, sharpen, sharpness);
-    backBuffer->Release();
+    if (state->d3d12)
+    {
+        // The swapchain only keeps its buffers alive while it isn't resized, which never happens
+        // before the GPU is done with this frame (WaitIdle above / in Hook_ResizeBuffers).
+        if (!state->pass12.Compose(state->queue, state->virtualIndex, backBuffer12, state->realW, state->realH,
+                                   sharpen, sharpness) &&
+            !state->loggedComposeFailure)
+        {
+            state->loggedComposeFailure = true;
+            Log("D3D12: could not record the FSR pass for this frame.");
+        }
+        backBuffer12->Release();
+        state->virtualIndex = (state->virtualIndex + 1) % state->pass12.GameBufferCount();
+    }
+    else
+    {
+        state->pass.Compose(state->gameBuffer, state->gameSrv, state->gameW, state->gameH, backBuffer, state->realW,
+                            state->realH, state->format, sharpen, sharpness);
+        backBuffer->Release();
+    }
 
     if (state->mouseReports > 0 || state->mouseResyncAt)
     {
@@ -503,9 +684,29 @@ HRESULT STDMETHODCALLTYPE Hook_GetBuffer(IDXGISwapChain* self, UINT buffer, REFI
         LockGuard guard(g_stateLock);
         SwapChainState* state = FindState(self);
         if (state && state->virtualized)
-            return state->gameBuffer->QueryInterface(riid, surface);
+        {
+            if (!surface)
+                return DXGI_ERROR_INVALID_CALL;
+            *surface = nullptr;
+            if (!state->d3d12)
+                return state->gameBuffer->QueryInterface(riid, surface);
+            ID3D12Resource* gameBuffer = state->pass12.GameBuffer(buffer);
+            return gameBuffer ? gameBuffer->QueryInterface(riid, surface) : DXGI_ERROR_INVALID_CALL;
+        }
     }
     return Original<PFN_GetBuffer>(self, kGetBuffer)(self, buffer, riid, surface);
+}
+
+UINT STDMETHODCALLTYPE Hook_GetCurrentBackBufferIndex(IDXGISwapChain3* self)
+{
+    if (!IsBypassed())
+    {
+        LockGuard guard(g_stateLock);
+        SwapChainState* state = FindState(self);
+        if (state && state->virtualized && state->d3d12)
+            return state->virtualIndex;
+    }
+    return Original<PFN_GetCurrentBackBufferIndex>(self, kGetCurrentBackBufferIndex)(self);
 }
 
 HRESULT STDMETHODCALLTYPE Hook_GetDesc(IDXGISwapChain* self, DXGI_SWAP_CHAIN_DESC* desc)
@@ -540,36 +741,68 @@ HRESULT STDMETHODCALLTYPE Hook_GetDesc1(IDXGISwapChain1* self, DXGI_SWAP_CHAIN_D
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* self, UINT count, UINT w, UINT h, DXGI_FORMAT format,
-                                             UINT flags)
+SwapChainState& GetOrCreateState(IDXGISwapChain* swapChain)
 {
-    auto original = Original<PFN_ResizeBuffers>(self, kResizeBuffers);
-    if (IsBypassed())
-        return original(self, count, w, h, format, flags);
+    SwapChainState* state = FindState(swapChain);
+    if (!state)
+    {
+        g_states.push_back(std::make_unique<SwapChainState>());
+        state = g_states.back().get();
+        state->swapChain = swapChain;
+    }
+    return *state;
+}
 
+// ResizeBuffers / ResizeBuffers1: resize, then hand the game new game buffers.
+template <typename ResizeFn>
+HRESULT ResizeAndVirtualize(IDXGISwapChain* self, UINT count, UINT w, UINT h, UINT flags, ID3D12CommandQueue* queue,
+                            ResizeFn resize)
+{
     LockGuard guard(g_stateLock);
     SwapChainState* state = FindState(self);
     if (state)
     {
         state->pass.ReleaseIntermediate();
         state->pass.Flush();
+        state->pass12.ReleaseIntermediate();
+        state->pass12.WaitIdle();
     }
 
     BypassScope bypass; // DXGI may call hooked methods internally while we hold the lock
-    HRESULT hr = original(self, count, w, h, format, flags);
+    HRESULT hr = resize();
     if (FAILED(hr))
     {
         Log("ResizeBuffers(%u, %ux%u) failed: 0x%08lX", count, w, h, static_cast<unsigned long>(hr));
         return hr;
     }
 
-    if (!state)
-    {
-        g_states.push_back(std::make_unique<SwapChainState>());
-        state = g_states.back().get();
-        state->swapChain = self;
-    }
-    Virtualize(*state, self, flags);
+    Virtualize(GetOrCreateState(self), self, flags, queue);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* self, UINT count, UINT w, UINT h, DXGI_FORMAT format,
+                                             UINT flags)
+{
+    auto original = Original<PFN_ResizeBuffers>(self, kResizeBuffers);
+    if (IsBypassed())
+        return original(self, count, w, h, format, flags);
+    return ResizeAndVirtualize(self, count, w, h, flags, nullptr,
+                               [&] { return original(self, count, w, h, format, flags); });
+}
+
+HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers1(IDXGISwapChain3* self, UINT count, UINT w, UINT h, DXGI_FORMAT format,
+                                              UINT flags, const UINT* nodeMasks, IUnknown* const* queues)
+{
+    auto original = Original<PFN_ResizeBuffers1>(self, kResizeBuffers1);
+    if (IsBypassed())
+        return original(self, count, w, h, format, flags, nodeMasks, queues);
+
+    ID3D12CommandQueue* queue = nullptr;
+    if (queues && queues[0])
+        queues[0]->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue));
+    HRESULT hr = ResizeAndVirtualize(self, count, w, h, flags, queue,
+                                     [&] { return original(self, count, w, h, format, flags, nodeMasks, queues); });
+    SafeRelease(queue);
     return hr;
 }
 
@@ -652,43 +885,51 @@ bool WriteVTableEntry(void** entry, void* value)
     return true;
 }
 
-void PatchSwapChainVTable(IDXGISwapChain* swapChain)
+// Returns true if the vtable is (now) hooked.
+bool PatchSwapChainVTable(IDXGISwapChain* swapChain)
 {
+    LockGuard guard(g_patchLock);
     void** vtable = *reinterpret_cast<void***>(swapChain);
     const int count = g_vtableCount.load();
     for (int i = 0; i < count; ++i)
     {
         if (g_vtables[i].vtable == vtable)
-            return;
+            return true;
     }
     if (count == kMaxVTables)
-        return;
+        return false;
 
-    // Only touch the IDXGISwapChain1 slots if this vtable really is an IDXGISwapChain1 vtable.
-    bool hasSwapChain1 = false;
-    IDXGISwapChain1* swapChain1 = nullptr;
-    if (SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&swapChain1))))
-    {
-        hasSwapChain1 = static_cast<void*>(swapChain1) == static_cast<void*>(swapChain);
-        swapChain1->Release();
-    }
+    // Only touch the IDXGISwapChain1/3 slots if this vtable really is an IDXGISwapChain1/3 vtable.
+    auto implements = [swapChain](REFIID iid) {
+        IUnknown* other = nullptr;
+        if (FAILED(swapChain->QueryInterface(iid, reinterpret_cast<void**>(&other))))
+            return false;
+        const bool same = static_cast<void*>(other) == static_cast<void*>(swapChain);
+        other->Release();
+        return same;
+    };
+    const bool hasSwapChain1 = implements(__uuidof(IDXGISwapChain1));
+    const bool hasSwapChain3 = hasSwapChain1 && implements(__uuidof(IDXGISwapChain3));
 
     struct HookEntry
     {
         Slot slot;
         void* hook;
-        bool swapChain1Only;
+        int minVersion; // 0 = IDXGISwapChain, 1 = IDXGISwapChain1, 3 = IDXGISwapChain3
     };
     const HookEntry hooks[] = {
-        {kRelease, reinterpret_cast<void*>(&Hook_Release), false},
-        {kPresent, reinterpret_cast<void*>(&Hook_Present), false},
-        {kGetBuffer, reinterpret_cast<void*>(&Hook_GetBuffer), false},
-        {kGetDesc, reinterpret_cast<void*>(&Hook_GetDesc), false},
-        {kResizeBuffers, reinterpret_cast<void*>(&Hook_ResizeBuffers), false},
-        {kResizeTarget, reinterpret_cast<void*>(&Hook_ResizeTarget), false},
-        {kGetDesc1, reinterpret_cast<void*>(&Hook_GetDesc1), true},
-        {kPresent1, reinterpret_cast<void*>(&Hook_Present1), true},
+        {kRelease, reinterpret_cast<void*>(&Hook_Release), 0},
+        {kPresent, reinterpret_cast<void*>(&Hook_Present), 0},
+        {kGetBuffer, reinterpret_cast<void*>(&Hook_GetBuffer), 0},
+        {kGetDesc, reinterpret_cast<void*>(&Hook_GetDesc), 0},
+        {kResizeBuffers, reinterpret_cast<void*>(&Hook_ResizeBuffers), 0},
+        {kResizeTarget, reinterpret_cast<void*>(&Hook_ResizeTarget), 0},
+        {kGetDesc1, reinterpret_cast<void*>(&Hook_GetDesc1), 1},
+        {kPresent1, reinterpret_cast<void*>(&Hook_Present1), 1},
+        {kGetCurrentBackBufferIndex, reinterpret_cast<void*>(&Hook_GetCurrentBackBufferIndex), 3},
+        {kResizeBuffers1, reinterpret_cast<void*>(&Hook_ResizeBuffers1), 3},
     };
+    const int version = hasSwapChain3 ? 3 : hasSwapChain1 ? 1 : 0;
 
     // Record the originals and publish the entry before patching, so a hook that fires on another
     // thread the moment it is written can always find its original.
@@ -696,7 +937,7 @@ void PatchSwapChainVTable(IDXGISwapChain* swapChain)
     entry.vtable = vtable;
     for (const HookEntry& hook : hooks)
     {
-        if (!hook.swapChain1Only || hasSwapChain1)
+        if (hook.minVersion <= version)
             entry.original[hook.slot] = vtable[hook.slot];
     }
     g_vtableCount.store(count + 1, std::memory_order_release);
@@ -705,6 +946,100 @@ void PatchSwapChainVTable(IDXGISwapChain* swapChain)
     {
         if (entry.original[hook.slot] && !WriteVTableEntry(&vtable[hook.slot], hook.hook))
             Log("Failed to patch swapchain vtable slot %d.", static_cast<int>(hook.slot));
+    }
+    return true;
+}
+
+// A swapchain the game just created. D3D12 swapchains (the device is a command queue) are
+// virtualized right away, before the game asks for their buffers; D3D11 ones are left as before
+// (they are virtualized on their next ResizeBuffers).
+void OnSwapChainCreated(IUnknown* device, IDXGISwapChain* swapChain)
+{
+    ID3D12CommandQueue* queue = nullptr;
+    if (!swapChain || FAILED(device->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))))
+        return;
+
+    if (!PatchSwapChainVTable(swapChain))
+    {
+        Log("D3D12: could not hook the new swapchain; FSR is not available.");
+        queue->Release();
+        return;
+    }
+
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    OrigGetDesc(swapChain, &desc);
+    {
+        LockGuard guard(g_stateLock);
+        BypassScope bypass;
+        Virtualize(GetOrCreateState(swapChain), swapChain, desc.Flags, queue);
+    }
+    queue->Release();
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateSwapChain(IDXGIFactory* self, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
+                                               IDXGISwapChain** swapChain)
+{
+    HRESULT hr = OriginalFactory<PFN_CreateSwapChain>(self, kCreateSwapChain)(self, device, desc, swapChain);
+    if (SUCCEEDED(hr) && device && swapChain && !IsBypassed())
+        OnSwapChainCreated(device, *swapChain);
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateSwapChainForHwnd(IDXGIFactory2* self, IUnknown* device, HWND window,
+                                                      const DXGI_SWAP_CHAIN_DESC1* desc,
+                                                      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
+                                                      IDXGIOutput* output, IDXGISwapChain1** swapChain)
+{
+    HRESULT hr = OriginalFactory<PFN_CreateSwapChainForHwnd>(self, kCreateSwapChainForHwnd)(
+        self, device, window, desc, fullscreen, output, swapChain);
+    if (SUCCEEDED(hr) && device && swapChain && !IsBypassed())
+        OnSwapChainCreated(device, *swapChain);
+    return hr;
+}
+
+void PatchFactoryVTable(IUnknown* factory)
+{
+    LockGuard guard(g_patchLock);
+    IDXGIFactory2* factory2 = nullptr;
+    if (!factory || FAILED(factory->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2))))
+        return;
+    void** vtable = *reinterpret_cast<void***>(factory2);
+    factory2->Release();
+
+    const int count = g_factoryVTableCount.load();
+    for (int i = 0; i < count; ++i)
+    {
+        if (g_factoryVTables[i].vtable == vtable)
+            return;
+    }
+    if (count == kMaxVTables)
+        return;
+
+    HookedFactoryVTable& entry = g_factoryVTables[count];
+    entry.vtable = vtable;
+    entry.original[kCreateSwapChain] = vtable[kCreateSwapChain];
+    entry.original[kCreateSwapChainForHwnd] = vtable[kCreateSwapChainForHwnd];
+    g_factoryVTableCount.store(count + 1, std::memory_order_release);
+
+    if (!WriteVTableEntry(&vtable[kCreateSwapChain], reinterpret_cast<void*>(&Hook_CreateSwapChain)) ||
+        !WriteVTableEntry(&vtable[kCreateSwapChainForHwnd], reinterpret_cast<void*>(&Hook_CreateSwapChainForHwnd)))
+        Log("Failed to patch the DXGI factory vtable.");
+}
+
+// The D3D12 renderer creates a new swapchain on every device reset: hook the factory classes that
+// can create it (the game's factory already exists, so patch the class through new instances).
+void PatchFactories(IDXGIFactory* fromDevice)
+{
+    PatchFactoryVTable(fromDevice);
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (auto createFactory1 = GetProc<PFN_CreateFactory1>(dxgi, "CreateDXGIFactory1"))
+    {
+        IUnknown* factory = nullptr;
+        if (SUCCEEDED(createFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+        {
+            PatchFactoryVTable(factory);
+            factory->Release();
+        }
     }
 }
 
@@ -810,6 +1145,7 @@ bool PatchFromDummySwapChains()
             SafeRelease(swapChain);
             DestroyWindow(window);
         }
+        PatchFactories(factory);
         factory->Release();
     }
 
@@ -838,7 +1174,8 @@ bool InstallHooks()
         return false;
     }
 
-    Log("Hooked %d DXGI swapchain vtable(s).", g_vtableCount.load());
+    Log("Hooked %d DXGI swapchain vtable(s) and %d factory vtable(s).", g_vtableCount.load(),
+        g_factoryVTableCount.load());
     LockGuard stateGuard(g_stateLock);
     SetStatus(HookState::WaitingForReset, "waiting for the game to reset its video device");
     return true;
