@@ -14,10 +14,13 @@ normally stretches the image with plain bilinear filtering. This mod does that u
 
 ## Requirements
 
-- STALKER Anomaly 1.5.x, **DX11** renderer (`AnomalyDX11.exe` / `AnomalyDX11AVX.exe`) or the modded exes' **DX12**
-  renderer (`AnomalyDX12AVX.exe`)
-- **Modded exes** ([themrdemonized/xray-monolith](https://github.com/themrdemonized/xray-monolith)). They build
-  LuaJIT with `ffi`, which the mod uses to load its DLL. GAMMA already includes them.
+- STALKER Anomaly 1.5.x with one of:
+  - **DX11** renderer (`AnomalyDX11.exe` / `AnomalyDX11AVX.exe`) of the **modded exes**
+    ([themrdemonized/xray-monolith](https://github.com/themrdemonized/xray-monolith)). GAMMA already includes them.
+  - **DX12** renderer (`AnomalyDX12AVX.exe`) of the **neXt-Ray engine**
+    ([Ozicom23/next-ray-engine](https://github.com/Ozicom23/next-ray-engine)), an X-Ray Monolith fork.
+
+  Both build LuaJIT with `ffi`, which the mod uses to load its DLL.
 - Windows 10 or 11, Linux with Proton, or macOS with D3DMetal (see [Limitations](#limitations))
 - Optional: Mod Configuration Menu (MCM) for in-game settings
 
@@ -70,7 +73,7 @@ Other scripts can read the current state with `anomaly_fsr.status()`, e.g.
 - The **first** main menu after launching the game isn't upscaled. Anomaly only runs mod scripts once a save loads.
 - The HUD and menus are drawn at the game resolution, so they are upscaled too (with FSR, not bilinear).
 - DX8/DX9/DX10 renderers aren't supported. The mod logs this and stays inactive.
-- DX12: the renderer has its own upscalers (FSR 3.1, XeSS) that render at a lower internal resolution and output
+- DX12 (neXt-Ray): the renderer has its own upscalers (FSR 3.1, XeSS) that render at a lower internal resolution and output
   at the game resolution. They can be combined with this mod, which then only does the final step to the display.
   With FSR 3.1 or XeSS frame generation enabled, the swapchain is replaced by theirs; that combination is untested.
 - On vanilla exes without `ffi`, the script falls back to `package.loadlib` (default settings, no MCM). If neither
@@ -98,7 +101,7 @@ The DLL patches DXGI's swapchain vtable (`Present`, `ResizeBuffers`, `GetBuffer`
    sizes already match, it's a plain copy. The passes run inside a separate `ID3DDeviceContextState`, so the
    engine's cached pipeline state is never disturbed.
 
-**DX12 renderer.** The engine creates a new swapchain on every device reset (`CreateSwapChainForHwnd` with its
+**DX12 renderer** (neXt-Ray engine, `AnomalyDX12AVX.exe`). The engine creates a new swapchain on every device reset (`CreateSwapChainForHwnd` with its
 command queue) instead of resizing it, so the DLL also hooks the DXGI factory and takes over the new swapchain right
 when it is created. The game gets one private buffer per swapchain buffer, plus a virtual
 `GetCurrentBackBufferIndex`. On `Present`, the FSR passes (or a copy) are recorded on the DLL's own command list

@@ -6,7 +6,8 @@
 
 namespace afsr {
 
-// D3D12 counterpart of FsrPass, for the D3D12 renderer of the modded exes (AnomalyDX12AVX.exe).
+// D3D12 counterpart of FsrPass, for the D3D12 renderer of the neXt-Ray engine (AnomalyDX12AVX.exe,
+// https://github.com/Ozicom23/next-ray-engine).
 // Owns the game-resolution buffers handed to the game in place of the swapchain buffers, and
 // records FSR 1 (EASU + optional RCAS), or a plain copy, into the real swapchain buffer on the
 // game's command queue. Everything is recorded on a private command list, so no game state is

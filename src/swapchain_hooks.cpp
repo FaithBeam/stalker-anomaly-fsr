@@ -9,7 +9,7 @@
 //
 // D3D11 renderer (AnomalyDX11*.exe): the engine resizes its swapchain on every device reset, so
 // ResizeBuffers is where it gets virtualized.
-// D3D12 renderer (AnomalyDX12*.exe): the engine creates a new swapchain on every device reset
+// D3D12 renderer (AnomalyDX12*.exe, neXt-Ray engine: https://github.com/Ozicom23/next-ray-engine): the engine creates a new swapchain on every device reset
 // (CreateSwapChainForHwnd with its command queue), so the factory's swapchain creation is hooked
 // too; that is also where the command queue comes from. The game gets one game buffer per
 // swapchain buffer and a virtual back buffer index that advances with each Present.

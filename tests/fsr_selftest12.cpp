@@ -1,5 +1,5 @@
 // End-to-end self test for anomaly_fsr.dll with a D3D12 device, mimicking the D3D12 renderer of the
-// modded exes (AnomalyDX12AVX.exe): CreateSwapChainForHwnd with the command queue, and a new
+// neXt-Ray engine (AnomalyDX12AVX.exe, https://github.com/Ozicom23/next-ray-engine): CreateSwapChainForHwnd with the command queue, and a new
 // swapchain on every device reset (vid_restart), buffers taken with GetBuffer(i) and picked with
 // GetCurrentBackBufferIndex, back buffers in the PRESENT state at Present.
 //
