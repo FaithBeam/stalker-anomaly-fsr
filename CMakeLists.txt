@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-project(anomaly_fsr VERSION 1.0.0 LANGUAGES CXX)
+project(anomaly_fsr VERSION 1.1.0 LANGUAGES CXX)
 
-# Builds bin/anomaly_fsr.dll for 64-bit STALKER Anomaly (DX11 renderer).
+# Builds bin/anomaly_fsr.dll for 64-bit STALKER Anomaly (DX11 and DX12 renderers).
 # Works with MSVC (Visual Studio 2019+) or MinGW-w64 (see cmake/mingw-w64-x86_64.cmake).
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -43,7 +43,9 @@ add_library(anomaly_fsr SHARED
   src/exports.cpp
   src/fsr_constants.cpp
   src/fsr_pass.cpp
+  src/fsr_pass12.cpp
   src/log.cpp
+  src/shader_compiler.cpp
   src/swapchain_hooks.cpp)
 
 target_include_directories(anomaly_fsr PRIVATE
@@ -77,4 +79,12 @@ target_compile_definitions(fsr_selftest PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNI
 target_link_libraries(fsr_selftest PRIVATE d3d11 dxguid)
 if(NOT MSVC)
   target_link_options(fsr_selftest PRIVATE -static -static-libgcc -static-libstdc++)
+endif()
+
+# The same for the D3D12 renderer: fsr_selftest12.exe path\to\anomaly_fsr.dll
+add_executable(fsr_selftest12 tests/fsr_selftest12.cpp)
+target_compile_definitions(fsr_selftest12 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(fsr_selftest12 PRIVATE d3d12 dxguid)
+if(NOT MSVC)
+  target_link_options(fsr_selftest12 PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
