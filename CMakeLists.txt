@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(anomaly_fsr VERSION 1.1.0 LANGUAGES CXX)
+project(anomaly_fsr VERSION 1.1.1 LANGUAGES CXX)
 
 # Builds bin/anomaly_fsr.dll for 64-bit STALKER Anomaly (DX11 and DX12 renderers).
 # Works with MSVC (Visual Studio 2019+) or MinGW-w64 (see cmake/mingw-w64-x86_64.cmake).
