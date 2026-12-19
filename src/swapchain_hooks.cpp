@@ -950,19 +950,26 @@ bool PatchSwapChainVTable(IDXGISwapChain* swapChain)
     return true;
 }
 
-// A swapchain the game just created. D3D12 swapchains (the device is a command queue) are
-// virtualized right away, before the game asks for their buffers; D3D11 ones are left as before
-// (they are virtualized on their next ResizeBuffers).
+// A swapchain the game just created: virtualized right away, before the game asks for its buffers.
+// D3D12: the device is the command queue. D3D11: the neXt-Ray DX11 renderer creates a new swapchain
+// on a device reset instead of resizing it whenever the frame latency waitable object is in use
+// (r4_swap_wait, windowed/borderless), so no ResizeBuffers ever follows.
 void OnSwapChainCreated(IUnknown* device, IDXGISwapChain* swapChain)
 {
-    ID3D12CommandQueue* queue = nullptr;
-    if (!swapChain || FAILED(device->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))))
+    if (!swapChain)
         return;
+
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D11Device* device11 = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))) &&
+        FAILED(device->QueryInterface(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device11))))
+        return;
+    SafeRelease(device11);
 
     if (!PatchSwapChainVTable(swapChain))
     {
-        Log("D3D12: could not hook the new swapchain; FSR is not available.");
-        queue->Release();
+        Log("Could not hook the new swapchain; FSR is not available.");
+        SafeRelease(queue);
         return;
     }
 
@@ -973,7 +980,7 @@ void OnSwapChainCreated(IUnknown* device, IDXGISwapChain* swapChain)
         BypassScope bypass;
         Virtualize(GetOrCreateState(swapChain), swapChain, desc.Flags, queue);
     }
-    queue->Release();
+    SafeRelease(queue);
 }
 
 HRESULT STDMETHODCALLTYPE Hook_CreateSwapChain(IDXGIFactory* self, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,

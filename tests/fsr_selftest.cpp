@@ -6,7 +6,7 @@
 //   fsr_selftest.exe path\to\anomaly_fsr.dll
 #include <windows.h>
 #include <d3d11_1.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -381,6 +381,60 @@ int main(int argc, char** argv)
     Check(state() == 2 && g_capture.width == kWindowW, "native resolution: copy only");
     PrintLog(dll);
     std::printf("status: %s\n", status());
+
+    // neXt-Ray DX11 reset with r4_swap_wait (windowed/borderless): the swapchain is destroyed and a new
+    // one with the frame latency waitable object is created at the game resolution; no ResizeBuffers.
+    gameRtv->Release();
+    swapChain->Release();
+    swapChain = nullptr;
+    PrintLog(dll);
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    hr = factory->CreateSwapChainForHwnd(g_device, window, &sd, &fs, nullptr, &swapChain);
+    Check(SUCCEEDED(hr), "neXt-Ray reset: CreateSwapChainForHwnd (waitable)");
+    if (FAILED(hr))
+        return 1;
+    PrintLog(dll);
+    {
+        HANDLE frameLatency = nullptr;
+        IDXGISwapChain2* swapChain2 = nullptr;
+        if (SUCCEEDED(swapChain->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&swapChain2))))
+        {
+            swapChain2->SetMaximumFrameLatency(2);
+            frameLatency = swapChain2->GetFrameLatencyWaitableObject();
+            swapChain2->Release();
+        }
+        Check(frameLatency != nullptr, "neXt-Ray reset: frame latency waitable object");
+
+        ID3D11Texture2D* recreatedBuffer = nullptr;
+        swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&recreatedBuffer));
+        realBuffer = nullptr;
+        g_realGetBuffer(swapChain, 0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&realBuffer));
+        Check(recreatedBuffer && recreatedBuffer != realBuffer, "neXt-Ray reset: GetBuffer returns the game buffer");
+        if (realBuffer)
+            realBuffer->Release();
+        if (recreatedBuffer)
+        {
+            g_context->UpdateSubresource(recreatedBuffer, 0, nullptr, image.data(), kGameW * 4, 0);
+            for (int frame = 0; frame < 3; ++frame)
+            {
+                if (frameLatency)
+                    WaitForSingleObjectEx(frameLatency, 1000, TRUE);
+                g_capture = {};
+                swapChain->Present(0, 0);
+            }
+            Check(state() == 3, "neXt-Ray reset: state = upscaling");
+            Check(g_capture.width == kWindowW && g_capture.height == kWindowH,
+                  "neXt-Ray reset: real back buffer is 1280x720");
+            Check(g_capture.width == kWindowW && IsRed(g_capture.At(100, 360)) && IsBlue(g_capture.At(1180, 360)),
+                  "neXt-Ray reset: image upscaled");
+            recreatedBuffer->Release();
+        }
+        if (frameLatency)
+            CloseHandle(frameLatency);
+    }
+    PrintLog(dll);
+    std::printf("status: %s\n", status());
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 
     swapChain->Release();
 
