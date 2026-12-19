@@ -17,7 +17,7 @@ normally stretches the image with plain bilinear filtering. This mod does that u
 - STALKER Anomaly 1.5.x with one of:
   - **DX11** renderer (`AnomalyDX11.exe` / `AnomalyDX11AVX.exe`) of the **modded exes**
     ([themrdemonized/xray-monolith](https://github.com/themrdemonized/xray-monolith)). GAMMA already includes them.
-  - **DX12** renderer (`AnomalyDX12AVX.exe`) of the **neXt-Ray engine**
+  - **DX11** (`AnomalyDX11AVX.exe`) or **DX12** (`AnomalyDX12AVX.exe`) renderer of the **neXt-Ray engine**
     ([Ozicom23/next-ray-engine](https://github.com/Ozicom23/next-ray-engine)), an X-Ray Monolith fork.
 
   Both build LuaJIT with `ffi`, which the mod uses to load its DLL.
@@ -59,7 +59,7 @@ On 2560×1440: 1970×1108, 1706×960, 1506×847, 1280×720. Only resolutions in 
 Everything is logged with an `[Anomaly FSR]` prefix to the console and `appdata/logs/xray_<user>.log`:
 
 ```
-[Anomaly FSR] Loaded C:\...\bin\anomaly_fsr.dll v1.1.0
+[Anomaly FSR] Loaded C:\...\bin\anomaly_fsr.dll v1.1.1
 [Anomaly FSR] Hooked 1 DXGI swapchain vtable(s) and 1 factory vtable(s).
 [Anomaly FSR] Resetting the video device to apply FSR
 [Anomaly FSR] Upscaling 1706x960 -> 2560x1440 with FSR 1.
@@ -73,9 +73,10 @@ Other scripts can read the current state with `anomaly_fsr.status()`, e.g.
 - The **first** main menu after launching the game isn't upscaled. Anomaly only runs mod scripts once a save loads.
 - The HUD and menus are drawn at the game resolution, so they are upscaled too (with FSR, not bilinear).
 - DX8/DX9/DX10 renderers aren't supported. The mod logs this and stays inactive.
-- DX12 (neXt-Ray): the renderer has its own upscalers (FSR 3.1, XeSS) that render at a lower internal resolution and output
-  at the game resolution. They can be combined with this mod, which then only does the final step to the display.
-  With FSR 3.1 or XeSS frame generation enabled, the swapchain is replaced by theirs; that combination is untested.
+- neXt-Ray: the renderers have their own upscalers (DX11: FSR 3 and DLSS; DX12: FSR 3.1 and XeSS) that render at a
+  lower internal resolution and output at the game resolution. They can be combined with this mod, which then only
+  does the final step to the display. On DX12, with FSR 3.1 or XeSS frame generation enabled, the swapchain is
+  replaced by theirs; that combination is untested.
 - On vanilla exes without `ffi`, the script falls back to `package.loadlib` (default settings, no MCM). If neither
   exists, it logs an error and does nothing.
 - macOS (CrossOver / Sikarugir / Whisky with D3DMetal) works. D3DMetal lacks `CreateDeviceContextState`, so the DLL
@@ -95,6 +96,9 @@ The DLL patches DXGI's swapchain vtable (`Present`, `ResizeBuffers`, `GetBuffer`
 
 1. When the engine resizes its swapchain (`CHW::Reset`), the DLL hands it a private texture at the game
    resolution through `GetBuffer`. The engine renders into that texture as if it were the back buffer.
+   neXt-Ray's DX11 renderer creates a new swapchain on a reset instead whenever its frame latency wait
+   (`r4_swap_wait`) is on in windowed or borderless mode; the DLL hooks the DXGI factory and takes that swapchain over
+   right when it is created.
 2. The real swapchain buffers are resized to the window client area. In exclusive fullscreen, `ResizeTarget`
    keeps the display at its native mode.
 3. On `Present`, the private texture is upscaled into the real back buffer with FSR 1 EASU, then RCAS. When the
@@ -130,7 +134,7 @@ cmake --build build --config Release
 Then copy `build/Release/anomaly_fsr.dll` to `mod/bin/` and zip `mod/` (with `bin/` and `gamedata/` at the root).
 
 `fsr_selftest.exe path\to\anomaly_fsr.dll` (built alongside the DLL; runs on Windows or under Wine) recreates the
-engine's swapchain and reset sequence. It checks the upscaled output, the reported swapchain size and that pipeline
+engine's swapchain and reset sequence, both the resize and neXt-Ray's recreated swapchain. It checks the upscaled output, the reported swapchain size and that pipeline
 state is preserved. `fsr_selftest12.exe` does the same for the DX12 renderer (swapchain recreated on reset, buffer
 indices, `ResizeBuffers1`).
 
